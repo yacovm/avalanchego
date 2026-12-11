@@ -63,9 +63,9 @@ func TestEpochInvokesMSMWaitForPendingBlock(t *testing.T) {
 
 	storage := newTestStorageWithGenesis(t)
 
-	vm := newBlockBuilderVM(storage, newPendingBlockSignal())
-	recorder := &emptyVoteRecorder{got: make(chan struct{}, 1)}
 	wc := &walCreator{t: t}
+	vm := newBlockBuilderVM(storage, wc, newPendingBlockSignal(), paramConfig)
+	recorder := &emptyVoteRecorder{got: make(chan struct{}, 1)}
 
 	inst := NewInstance(Config{
 		LastNonSimplexInnerBlock: genesisBlock,
@@ -289,17 +289,13 @@ func TestHonestLeaderBuildsOnFutureDatedParent(t *testing.T) {
 		}, byzantineID.ToNodeID()))
 	}
 
-	network.seq++
-
-	network.sync()
-	committed, _, err := nodes[0].storage.GetBlock(network.seq - 1)
-	require.NoError(t, err)
-	require.Equal(t, futureDated.Digest(), committed.Digest())
+	committed, _ := network.commitNextBlock()
+	require.Equal(t, futureDated.Digest(), committed.(*ParsedBlock).Digest())
 
 	// The next round is led by an honest validator. Its block should be accepted well before
 	// the honest validators' clocks reach the parent's timestamp.
 	require.False(t, simplex.LeaderForRound(validatorIDs, futureDated.Metadata.SimplexProtocolMetadata.Round+1).Equals(byzantineID.ToNodeID()))
-	network.pending.addPendingBlock()
+	network.pending.addPendingBlock(network.seq)
 	for _, n := range nodes {
 		require.Eventually(t, func() bool {
 			return n.storage.NumBlocks() > network.seq
@@ -783,7 +779,6 @@ func TestValidatorSetsMetadataFromSnowman(t *testing.T) {
 
 	pChain := newTestPChain(genesisSet)
 	network := newNetwork(t, pChain)
-	network.seq = numNonSimplexBlocks
 	storage := newTestStorage()
 
 	var lastBlock common.VMBlock
@@ -839,8 +834,6 @@ func TestInstanceZeroBlockAfterPreSimplexBlocks(t *testing.T) {
 	pChain := newTestPChain(metadata.NodePKMappings{nodeA, nodeB})
 
 	network := newNetwork(t, pChain)
-	// The zero block is built automatically at zeroBlockSeq; the first block the network asks for follows it.
-	network.seq = zeroBlockSeq + 1
 
 	for _, id := range []common.NodeID{nodeA.NodeID.ToNodeID(), nodeB.NodeID.ToNodeID()} {
 		network.addNodeWithConfig(id, nodeConfig{
@@ -1210,9 +1203,14 @@ func TestInstanceMaxBlacklistedRoundsRollingRestart(t *testing.T) {
 	targets := map[uint64]uint16{1: initialRounds}
 	acceptNewBlocks := func(count int) {
 		for range count {
-			block, _ := network.acceptNewBlock()
-			leader := simplex.LeaderForRound(genesisSet.NodeIDs(), block.BlockHeader().Round)
-			targets[block.BlockHeader().Seq] = maxBlacklistedRoundsByNode[leader]
+			from := network.seq
+			network.acceptNewBlock()
+			// The protocol may have committed blocks of its own before the requested one.
+			for seq := from; seq < network.seq; seq++ {
+				block := nodes[0].storage.WaitForBlockCommit(seq)
+				leader := simplex.LeaderForRound(genesisSet.NodeIDs(), block.BlockHeader().Round)
+				targets[seq] = maxBlacklistedRoundsByNode[leader]
+			}
 		}
 	}
 
@@ -1441,12 +1439,7 @@ func TestNonValidatorStallsOnStaleTelockDependency(t *testing.T) {
 	// The new epoch builds two blocks with sequences k+1 and k+2. Only wait for the validators to commit them,
 	// so a stalled non-validator fails the assertion below instead of hanging the test.
 	for range 2 {
-		network.waitUntilValidatorsReady()
-		network.pending.addPendingBlock()
-		for _, validator := range []*node{node1, node2, node3} {
-			validator.storage.WaitForBlockCommit(network.seq)
-		}
-		network.seq++
+		network.acceptNewBlockOn(*node1, *node2, *node3)
 	}
 
 	require.Eventually(t, func() bool {

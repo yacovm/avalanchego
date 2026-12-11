@@ -8,6 +8,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"sync"
 	"testing"
@@ -17,6 +18,7 @@ import (
 	metadata "github.com/ava-labs/avalanchego/graft/simplex/msm"
 	"github.com/ava-labs/avalanchego/graft/simplex/testutil"
 	"github.com/ava-labs/avalanchego/graft/simplex/wal"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
 )
@@ -308,6 +310,33 @@ func (w *walCreator) containsNotarization(round uint64) bool {
 	return false
 }
 
+// highestQuorumSeq returns the highest sequence of a block notarized or finalized in any WAL
+// this creator handed out, or 0 if there is none.
+func (w *walCreator) highestQuorumSeq() uint64 {
+	w.lock.Lock()
+	wals := append([]*testutil.TestWAL(nil), w.wals...)
+	w.lock.Unlock()
+
+	var highest uint64
+	for _, tw := range wals {
+		records, err := tw.ReadAll()
+		require.NoError(w.t, err)
+		for _, record := range records {
+			switch binary.BigEndian.Uint16(record[:2]) {
+			case common.NotarizationRecordType:
+				_, vote, err := common.ParseNotarizationRecord(record)
+				require.NoError(w.t, err)
+				highest = max(highest, vote.Seq)
+			case common.FinalizationRecordType:
+				finalization, err := common.FinalizationFromRecord(record, &testCryptoOps{})
+				require.NoError(w.t, err)
+				highest = max(highest, finalization.Finalization.Seq)
+			}
+		}
+	}
+	return highest
+}
+
 // reparseBlock rebuilds an independent ParsedBlock from a verified block's wire bytes.
 // The zero block has no inner block, so its inner bytes stay empty.
 func reparseBlock(t *testing.T, vb common.VerifiedBlock) *ParsedBlock {
@@ -478,87 +507,100 @@ func translateOutgoingToIncomingMessage(t *testing.T, msg *common.Message) *comm
 	}
 }
 
-// pendingBlockSignal is the network's shared mempool. It stays pending until a block builder consumes it,
-// so an offline leader only delays the block: rounds are empty notarized until an online leader claims it.
+// pendingBlockSignal is the network's shared mempool. It asks the network to build a block carrying an inner block
+// at a given sequence. Like a real mempool, which keeps a transaction until a block including it is accepted, building
+// a block does not consume the request: if the proposal is dropped, e.g. because its round timed out or its leader is
+// offline, the leader of a later round at that sequence builds it again. A node considers the request outstanding until
+// it commits the block at its sequence.
 type pendingBlockSignal struct {
 	lock    sync.Mutex
 	pending bool
-	ch      chan struct{}
+	seq     uint64
+	// ch is closed and replaced on every addPendingBlock, waking waiters so they re-check the request.
+	ch chan struct{}
 }
 
 func newPendingBlockSignal() *pendingBlockSignal {
 	return &pendingBlockSignal{ch: make(chan struct{})}
 }
 
-// pendingBlockSignal is the network's shared mempool. It stays pending until a block builder consumes it,
-// so calling addPendingBlock will always produce a block.
-// If the current leader is offline, rounds are empty notarized until an online leader claims it.
-func (s *pendingBlockSignal) addPendingBlock() {
+// addPendingBlock asks the network to build a block carrying an inner block at sequence [seq].
+func (s *pendingBlockSignal) addPendingBlock(seq uint64) {
 	s.lock.Lock()
 	defer s.lock.Unlock()
 
 	s.pending = true
+	s.seq = seq
 	close(s.ch)
 	s.ch = make(chan struct{})
 }
 
-// wait returns once a block is pending or ctx is cancelled. It does not
-// consume the block for block building.
-func (s *pendingBlockSignal) wait(ctx context.Context) {
+// pendingBlockPollInterval bounds how long a waiter takes to notice a change of its node's chain,
+// as notarizing or committing a block does not wake it.
+const pendingBlockPollInterval = 10 * time.Millisecond
+
+// wait returns true once a block is requested at a sequence [ready] accepts, or false if ctx is cancelled first.
+func (s *pendingBlockSignal) wait(ctx context.Context, ready func(seq uint64) bool) bool {
 	for {
 		s.lock.Lock()
-		pending, ch := s.pending, s.ch
+		pending, seq, ch := s.pending, s.seq, s.ch
 		s.lock.Unlock()
 
-		if pending {
-			return
-		}
-
-		select {
-		case <-ch:
-		case <-ctx.Done():
-			return
-		}
-	}
-}
-
-// consume waits for a pending block and claims it, reporting false if ctx is cancelled first.
-// called from the block builder.
-func (s *pendingBlockSignal) consume(ctx context.Context) bool {
-	for {
-		s.lock.Lock()
-		ch := s.ch
-		if s.pending {
-			s.pending = false
-			s.lock.Unlock()
+		if pending && ready(seq) {
 			return true
 		}
-		s.lock.Unlock()
 
 		select {
 		case <-ch:
+		case <-time.After(pendingBlockPollInterval):
 		case <-ctx.Done():
 			return false
 		}
 	}
 }
 
-// blockBuilderVM builds an inner block only when the test arms a pending block, so the
-// chain grows one block per index call.
+// blockBuilderVM builds an inner block only at the sequence the test requested a block at,
+// so the chain grows by a single inner block per request.
 type blockBuilderVM struct {
 	storage *testStorage
+	wals    *walCreator
 	pending *pendingBlockSignal
-	bd      testInnerBlockDeserializer
+	// maxBuildWait bounds how long BuildBlock waits for its node to reach the requested sequence.
+	maxBuildWait time.Duration
+	bd           testInnerBlockDeserializer
 }
 
-func newBlockBuilderVM(storage *testStorage, pending *pendingBlockSignal) *blockBuilderVM {
-	return &blockBuilderVM{storage: storage, pending: pending}
+func newBlockBuilderVM(storage *testStorage, wals *walCreator, pending *pendingBlockSignal, params ParameterConfig) *blockBuilderVM {
+	return &blockBuilderVM{
+		storage: storage,
+		wals:    wals,
+		pending: pending,
+		// Outlast the proposal timeout, after which the instance asks for a block without an inner block if one is needed.
+		maxBuildWait: 4 * params.MaxNetworkDelay,
+	}
+}
+
+// errNothingToBuild is returned by BuildBlock when no block is requested at the sequence its node builds,
+// like a VM whose mempool is empty.
+var errNothingToBuild = errors.New("no block is requested at the next sequence")
+
+// nextSeq returns the sequence of the next block the node builds, which extends the highest
+// block the node committed, notarized or finalized.
+func (vm *blockBuilderVM) nextSeq() uint64 {
+	return max(vm.storage.NumBlocks(), vm.wals.highestQuorumSeq()+1)
 }
 
 func (vm *blockBuilderVM) BuildBlock(ctx context.Context, pChainHeight uint64) (common.VMBlock, error) {
-	// Claiming the pending block is what gates block building.
-	if !vm.pending.consume(ctx) {
-		return nil, ctx.Err()
+	// Only build on top of the block preceding the requested one. Above it, e.g. if the requested block is notarized but
+	// not yet finalized, the block building context is cancelled if the instance needs a block without an inner block.
+	// Otherwise, give up so the round times out, rather than block the proposer.
+	waitCtx, cancel := context.WithTimeout(ctx, vm.maxBuildWait)
+	defer cancel()
+	if !vm.pending.wait(waitCtx, func(seq uint64) bool { return vm.nextSeq() == seq }) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		return nil, errNothingToBuild
 	}
 
 	// the inner height is the seq of the block being built, which is how many blocks the node
@@ -573,9 +615,11 @@ func (vm *blockBuilderVM) ParseBlock(ctx context.Context, bytes []byte) (common.
 	return vm.bd.ParseBlock(ctx, bytes)
 }
 
-// WaitForPendingBlock returns while a block is pending, or when ctx is cancelled.
+// WaitForPendingBlock returns once a block the node has not committed yet is requested,
+// or when ctx is cancelled. It keeps returning while the requested block is notarized but not committed,
+// so the round after it can time out, and the requested block be finalized by a block without an inner block.
 func (vm *blockBuilderVM) WaitForPendingBlock(ctx context.Context) {
-	vm.pending.wait(ctx)
+	vm.pending.wait(ctx, func(seq uint64) bool { return vm.storage.NumBlocks() <= seq })
 }
 
 // noopICMTransition keeps every block in the same ICM epoch, so an epoch only ever changes
@@ -721,11 +765,7 @@ func newNetwork(t *testing.T, pChain *testPlatformChain) *network {
 		pending:           newPendingBlockSignal(),
 		offline:           make(map[common.NodeID]struct{}),
 		epochValidatorSet: genesisNodes,
-
-		// Genesis at seq 0. Then first simplex block is built automatically
-		// without a build block notification
-		seq:   2,
-		epoch: firstEverEpoch,
+		epoch:             firstEverEpoch,
 	}
 }
 
@@ -756,8 +796,13 @@ func (n *network) addNodeWithConfig(id common.NodeID, cfg nodeConfig) *node {
 
 	comm := newInstanceComm(n, id)
 
-	vm := newBlockBuilderVM(storage, n.pending)
 	wc := &walCreator{t: n.t}
+	// track the WALs handed to the instance directly, e.g. on restart, as the block builder reads them
+	for _, w := range cfg.wals {
+		if tw, ok := w.(*testutil.TestWAL); ok {
+			wc.wals = append(wc.wals, tw)
+		}
+	}
 	var lastNonSimplex common.VMBlock = genesisBlock
 	if cfg.lastNonSimplexBlock != nil {
 		lastNonSimplex = cfg.lastNonSimplexBlock
@@ -766,6 +811,7 @@ func (n *network) addNodeWithConfig(id common.NodeID, cfg nodeConfig) *node {
 	if cfg.params != nil {
 		params = *cfg.params
 	}
+	vm := newBlockBuilderVM(storage, wc, n.pending, params)
 
 	instance := NewInstance(Config{
 		LastNonSimplexInnerBlock: lastNonSimplex,
@@ -807,6 +853,11 @@ func (n *network) addNodeWithConfig(id common.NodeID, cfg nodeConfig) *node {
 		// ensure a unique id; snapshot because nodes may be added concurrently
 		for _, node := range n.nodes {
 			require.NotEqual(n.t, node.id, id)
+		}
+		// The first simplex block (the zero block) is built automatically on top of the ledger
+		// the network starts from, so the first block we ask for comes after it.
+		if len(n.nodes) == 0 {
+			n.seq = storage.NumBlocks() + 1
 		}
 		n.nodes = append(n.nodes, node)
 	}
@@ -861,24 +912,54 @@ func (n *network) sync() {
 
 // acceptNewBlock blocks until every online node has accepted a newly indexed block.
 func (n *network) acceptNewBlock() (common.VerifiedBlock, common.Finalization) {
-	// no nodes have indexed this sequence yet
-	for _, node := range n.nodes {
-		_, _, err := node.storage.Retrieve(n.seq)
-		require.ErrorIs(n.t, err, common.ErrBlockNotFound)
-	}
+	return n.acceptNewBlockOn(n.onlineNodes()...)
+}
 
+// acceptNewBlockOn is like acceptNewBlock, but only waits for [nodes] to accept the block.
+func (n *network) acceptNewBlockOn(nodes ...node) (common.VerifiedBlock, common.Finalization) {
 	n.waitUntilValidatorsReady()
 
-	// Adds a pending block to the network, to be built by the next online node.
-	n.pending.addPendingBlock()
+	for {
+		for _, node := range n.nodesSnapshot() {
+			if block, _, err := node.storage.Retrieve(n.seq); err == nil {
+				require.Nil(n.t, block.(*ParsedBlock).InnerBlock, "node %x committed an inner block at seq %d that was never requested", node.id, n.seq)
+			}
+		}
 
+		// Ask for a block at the next sequence. Leaders build it until it is notarized.
+		n.pending.addPendingBlock(n.seq)
+		block, finalization := n.commitNextBlockOn(nodes...)
+		if block.(*ParsedBlock).InnerBlock != nil {
+			return block, finalization
+		}
+		// The protocol committed a block without an inner block on its own at this sequence,
+		// e.g. a leader finalizing a block that some nodes timed out on, so ask again at the next one.
+	}
+}
+
+// onlineNodes returns the nodes of the network that are not offline.
+func (n *network) onlineNodes() []node {
+	var online []node
+	for _, node := range n.nodesSnapshot() {
+		if !n.isOffline(node.id) {
+			online = append(online, node)
+		}
+	}
+	return online
+}
+
+// commitNextBlock waits until every online node commits the same block at the network's next sequence,
+// then advances the network past it.
+func (n *network) commitNextBlock() (common.VerifiedBlock, common.Finalization) {
+	return n.commitNextBlockOn(n.onlineNodes()...)
+}
+
+// commitNextBlockOn is like commitNextBlock, but only waits for [nodes] to commit the block.
+func (n *network) commitNextBlockOn(nodes ...node) (common.VerifiedBlock, common.Finalization) {
 	var block common.VerifiedBlock
 	var finalization common.Finalization
-	for _, node := range n.nodes {
-		if n.isOffline(node.id) {
-			continue
-		}
-		committedBlock := node.storage.WaitForBlockCommit(n.seq)
+	for _, node := range nodes {
+		committedBlock := n.waitForCommit(node, n.seq)
 		if block == nil {
 			_, fin, err := node.storage.Retrieve(n.seq)
 			require.NoError(n.t, err)
@@ -901,6 +982,27 @@ func (n *network) acceptNewBlock() (common.VerifiedBlock, common.Finalization) {
 	}
 
 	return block, finalization
+}
+
+// commitTimeout bounds how long a node may take to commit a block before the test fails,
+// instead of hanging until the test binary times out.
+const commitTimeout = time.Minute
+
+// waitForCommit returns the block [nd] commits at [seq], failing the test if it does not within commitTimeout.
+func (n *network) waitForCommit(nd node, seq uint64) common.VerifiedBlock {
+	if !assert.Eventually(n.t, func() bool {
+		_, _, err := nd.storage.Retrieve(seq)
+		return err == nil
+	}, commitTimeout, 10*time.Millisecond) {
+		n.pending.lock.Lock()
+		pending, requested := n.pending.pending, n.pending.seq
+		n.pending.lock.Unlock()
+		for _, o := range n.nodesSnapshot() {
+			n.t.Logf("node %x: offline=%t, committed=%d, next seq=%d", o.id, n.isOffline(o.id), o.storage.NumBlocks(), o.vm.nextSeq())
+		}
+		require.FailNow(n.t, "block not committed", "node %x did not commit seq %d (pending=%t, requested seq=%d)", nd.id, seq, pending, requested)
+	}
+	return nd.storage.WaitForBlockCommit(seq)
 }
 
 // waitUntilSealingBlock waits until every node commits the block at the current seq,
