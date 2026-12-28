@@ -94,6 +94,7 @@ func TestHealthCheckSubnet(t *testing.T) {
 				testThreadPoolSize,
 				resourceTracker,
 				sb,
+				subnets.NoOpMembershipChecker,
 				peerTracker,
 				p2pTracker,
 				prometheus.NewRegistry(),

@@ -1327,6 +1327,7 @@ func TestBootstrapPartiallyAccepted(t *testing.T) {
 		2,
 		cpuTracker,
 		subnet,
+		subnets.NoOpMembershipChecker,
 		peers,
 		peerTracker,
 		prometheus.NewRegistry(),

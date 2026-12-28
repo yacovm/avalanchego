@@ -28,7 +28,6 @@ go_test(
     srcs = [
         "config_test.go",
         "membership_ca_test.go",
-        "membership_test.go",
         "subnet_test.go",
     ],
     embed = [":subnets"],

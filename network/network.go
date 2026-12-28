@@ -788,7 +788,7 @@ func (n *network) getPeers(
 
 		_, areTheyAValidator := n.config.Validators.GetValidator(subnetID, nodeID)
 		// check if the peer is allowed to connect to the subnet
-		if !allower.IsAllowed(nodeID, areTheyAValidator) {
+		if !n.isAllowed(allower, subnetID, nodeID, areTheyAValidator) {
 			continue
 		}
 
@@ -796,6 +796,17 @@ func (n *network) getPeers(
 	}
 
 	return peers
+}
+
+// isAllowed returns whether messages of [subnetID] may be sent to [nodeID]:
+// either [allower] allows it, or the subnet's membership CA certified it.
+func (n *network) isAllowed(
+	allower subnets.Allower,
+	subnetID ids.ID,
+	nodeID ids.NodeID,
+	isValidator bool,
+) bool {
+	return allower.IsAllowed(nodeID, isValidator) || n.IsCertified(subnetID, nodeID)
 }
 
 // samplePeers samples connected peers attempting to align with the number of
@@ -831,7 +842,7 @@ func (n *network) samplePeers(
 
 			_, areTheyAValidator := n.config.Validators.GetValidator(subnetID, peerID)
 			// check if the peer is allowed to connect to the subnet
-			if !allower.IsAllowed(peerID, areTheyAValidator) {
+			if !n.isAllowed(allower, subnetID, peerID, areTheyAValidator) {
 				return false
 			}
 

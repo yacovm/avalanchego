@@ -77,6 +77,7 @@ func TestHandlerDropsTimedOutMessages(t *testing.T) {
 		testThreadPoolSize,
 		resourceTracker,
 		subnets.New(ctx.NodeID, subnets.Config{}),
+		subnets.NoOpMembershipChecker,
 		commontracker.NewPeers(),
 		peerTracker,
 		prometheus.NewRegistry(),
@@ -190,6 +191,7 @@ func TestHandlerClosesOnError(t *testing.T) {
 		testThreadPoolSize,
 		resourceTracker,
 		subnets.New(ctx.NodeID, subnets.Config{}),
+		subnets.NoOpMembershipChecker,
 		commontracker.NewPeers(),
 		peerTracker,
 		prometheus.NewRegistry(),
@@ -296,6 +298,7 @@ func TestHandlerDropsGossipDuringBootstrapping(t *testing.T) {
 		testThreadPoolSize,
 		resourceTracker,
 		subnets.New(ctx.NodeID, subnets.Config{}),
+		subnets.NoOpMembershipChecker,
 		commontracker.NewPeers(),
 		peerTracker,
 		prometheus.NewRegistry(),
@@ -390,6 +393,7 @@ func TestHandlerDispatchInternal(t *testing.T) {
 		testThreadPoolSize,
 		resourceTracker,
 		subnets.New(ctx.NodeID, subnets.Config{}),
+		subnets.NoOpMembershipChecker,
 		commontracker.NewPeers(),
 		peerTracker,
 		prometheus.NewRegistry(),
@@ -577,6 +581,7 @@ func TestDynamicEngineTypeDispatch(t *testing.T) {
 				testThreadPoolSize,
 				resourceTracker,
 				subnets.New(ids.EmptyNodeID, subnets.Config{}),
+				subnets.NoOpMembershipChecker,
 				commontracker.NewPeers(),
 				peerTracker,
 				prometheus.NewRegistry(),
@@ -663,6 +668,7 @@ func TestHandlerStartError(t *testing.T) {
 		testThreadPoolSize,
 		resourceTracker,
 		subnets.New(ctx.NodeID, subnets.Config{}),
+		subnets.NoOpMembershipChecker,
 		commontracker.NewPeers(),
 		peerTracker,
 		prometheus.NewRegistry(),
@@ -696,4 +702,49 @@ func createSubscriber() (common.Subscription, chan<- common.Message) {
 	}
 
 	return subscription, messages
+}
+
+type testMembers map[ids.ID]set.Set[ids.NodeID]
+
+func (m testMembers) IsCertified(subnetID ids.ID, nodeID ids.NodeID) bool {
+	members := m[subnetID]
+	return members.Contains(nodeID)
+}
+
+func TestShouldHandleMembers(t *testing.T) {
+	var (
+		myNodeID    = ids.GenerateTestNodeID()
+		subnetID    = ids.GenerateTestID()
+		validator   = ids.GenerateTestNodeID()
+		member      = ids.GenerateTestNodeID()
+		otherMember = ids.GenerateTestNodeID()
+	)
+	vdrs := validators.NewManager()
+	require.NoError(t, vdrs.AddStaker(subnetID, validator, nil, ids.Empty, 1))
+
+	h := &handler{
+		ctx:        &snow.ConsensusContext{Context: &snow.Context{SubnetID: subnetID}},
+		validators: vdrs,
+		subnet:     subnets.New(myNodeID, subnets.Config{ValidatorOnly: true}),
+		members: testMembers{
+			subnetID:             set.Of(member),
+			ids.GenerateTestID(): set.Of(otherMember),
+		},
+	}
+
+	tests := []struct {
+		name     string
+		nodeID   ids.NodeID
+		expected bool
+	}{
+		{name: "validator", nodeID: validator, expected: true},
+		{name: "member", nodeID: member, expected: true},
+		{name: "member of another subnet", nodeID: otherMember},
+		{name: "stranger", nodeID: ids.GenerateTestNodeID()},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			require.Equal(t, test.expected, h.ShouldHandle(test.nodeID))
+		})
+	}
 }

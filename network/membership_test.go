@@ -16,6 +16,7 @@ import (
 
 	"github.com/ava-labs/avalanchego/ids"
 	"github.com/ava-labs/avalanchego/network/peer"
+	"github.com/ava-labs/avalanchego/snow/engine/common"
 	"github.com/ava-labs/avalanchego/snow/validators"
 	"github.com/ava-labs/avalanchego/staking"
 	"github.com/ava-labs/avalanchego/staking/stakingtest"
@@ -321,6 +322,20 @@ func TestConnectionGrantsMembership(t *testing.T) {
 	}
 
 	require.True(validatorNet.membership.IsCertified(subnetID, memberConfig.MyNodeID))
+
+	// The validator sends the subnet's messages to the member, although the
+	// subnet's own config does not allow it, and no other subnet's.
+	subnet := subnets.New(validatorID, base.SubnetConfigs[subnetID])
+	require.False(subnet.IsAllowed(memberConfig.MyNodeID, false))
+	require.Len(validatorNet.getPeers(set.Of(memberConfig.MyNodeID), subnetID, subnet), 1)
+	require.Empty(validatorNet.getPeers(set.Of(memberConfig.MyNodeID), ids.GenerateTestID(), subnet))
+	sampled := common.SendConfig{NonValidators: 1}
+	require.Len(validatorNet.samplePeers(sampled, subnetID, subnet), 1)
+
+	validatorNet.membership.untrack(memberConfig.MyNodeID)
+	require.Empty(validatorNet.getPeers(set.Of(memberConfig.MyNodeID), subnetID, subnet))
+	require.Empty(validatorNet.samplePeers(sampled, subnetID, subnet))
+	validatorNet.membership.track(memberConfig.MyNodeID, certifiedSubnets{subnetID: time.Now().Add(time.Hour)})
 
 	// A reconnect must verify its chain afresh rather than inherit this record.
 	memberNet.StartClose()

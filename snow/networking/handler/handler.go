@@ -126,6 +126,8 @@ type handler struct {
 	closed chan struct{}
 
 	subnet subnets.Subnet
+	// Reports the peers that [subnet] admits by certificate
+	members subnets.MembershipChecker
 
 	// Tracks the peers that are currently connected to this subnet
 	peerTracker commontracker.Peers
@@ -143,6 +145,7 @@ func New(
 	threadPoolSize int,
 	resourceTracker tracker.ResourceTracker,
 	subnet subnets.Subnet,
+	members subnets.MembershipChecker,
 	peerTracker commontracker.Peers,
 	p2pTracker *peertracker.PeerTracker,
 	reg prometheus.Registerer,
@@ -160,6 +163,7 @@ func New(
 		closed:            make(chan struct{}),
 		resourceTracker:   resourceTracker,
 		subnet:            subnet,
+		members:           members,
 		peerTracker:       peerTracker,
 		p2pTracker:        p2pTracker,
 	}
@@ -203,7 +207,8 @@ func (h *handler) Context() *snow.ConsensusContext {
 
 func (h *handler) ShouldHandle(nodeID ids.NodeID) bool {
 	_, ok := h.validators.GetValidator(h.ctx.SubnetID, nodeID)
-	return h.subnet.IsAllowed(nodeID, ok)
+	return h.subnet.IsAllowed(nodeID, ok) ||
+		h.members.IsCertified(h.ctx.SubnetID, nodeID)
 }
 
 func (h *handler) SetEngineManager(engineManager *EngineManager) {
